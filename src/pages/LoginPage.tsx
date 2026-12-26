@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { PublicLayout } from '../components/layout/PublicLayout';
 import { Alert } from '../components/ui/Alert';
@@ -8,12 +8,28 @@ import { useApp } from '../context/AppContext';
 import type { UserRole } from '../types';
 import { isValidEmail, isValidPhone } from '../utils/formatters';
 
-export function LoginPage() {
+export function LoginPage({ initialMode = 'login' }: { initialMode?: 'login' | 'register' }) {
   const { login, register } = useApp();
   const navigate = useNavigate();
 
-  const [mode, setMode] = useState<'login' | 'register'>('login');
+  const [mode, setMode] = useState<'login' | 'register'>(initialMode);
   const [role, setRole] = useState<UserRole>('patient');
+
+  useEffect(() => {
+    setMode(initialMode);
+    setErrorMsg('');
+    setFieldErrors({});
+    if (initialMode === 'register') {
+      setEmail('');
+      setPassword('');
+      setConfirmPassword('');
+    } else {
+      setEmail(
+        role === 'patient' ? 'priya.patil@example.in' : 'dr.kulkarni@sahyadriclinic.in'
+      );
+      setPassword('password123');
+    }
+  }, [initialMode]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Login fields
   const [email, setEmail] = useState('priya.patil@example.in');

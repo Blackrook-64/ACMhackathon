@@ -67,7 +67,8 @@ export default function App() {
         <Routes>
           {/* Public Screens */}
           <Route path="/" element={<HomePage />} />
-          <Route path="/login" element={<LoginPage />} />
+          <Route path="/login" element={<LoginPage initialMode="login" />} />
+          <Route path="/register" element={<LoginPage initialMode="register" />} />
 
           {/* Patient Portal */}
           <Route path="/patient" element={<Navigate to="/patient/dashboard" replace />} />

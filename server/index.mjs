@@ -21,8 +21,19 @@ import {
 } from './db.mjs';
 
 const PORT = Number(process.env.PORT || 4000);
-const HOST = process.env.HOST || '127.0.0.1';
+const IS_PROD = process.env.NODE_ENV === 'production';
+const HOST = process.env.HOST || (IS_PROD ? '0.0.0.0' : '127.0.0.1');
 const COOKIE_NAME = 'sl_session';
+const COOKIE_SECURE =
+  process.env.COOKIE_SECURE === 'true' || (IS_PROD && process.env.COOKIE_SECURE !== 'false');
+const RAW_SAMESITE = String(process.env.COOKIE_SAMESITE || 'Lax');
+const COOKIE_SAMESITE = ['Lax', 'Strict', 'None'].includes(RAW_SAMESITE) ? RAW_SAMESITE : 'Lax';
+const ALLOWED_ORIGINS = new Set(
+  String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
 
 const db = openDatabase();
@@ -190,12 +201,27 @@ function parseCookies(req) {
   return out;
 }
 
-function sendJson(res, status, data, headers = {}) {
+function getCorsHeaders(req) {
+  const origin = req.headers.origin;
+  if (!origin || !ALLOWED_ORIGINS.has(origin.replace(/\/+$/, ''))) {
+    return {};
+  }
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+    Vary: 'Origin',
+  };
+}
+
+function sendJson(req, res, status, data, headers = {}) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
+    ...getCorsHeaders(req),
     ...headers,
   });
   res.end(body);
@@ -203,11 +229,13 @@ function sendJson(res, status, data, headers = {}) {
 
 function setSessionCookie(token) {
   const maxAge = Math.floor(SESSION_TTL_MS / 1000);
-  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAge}`;
+  const securePart = COOKIE_SECURE ? '; Secure' : '';
+  return `${COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=${COOKIE_SAMESITE}${securePart}; Max-Age=${maxAge}`;
 }
 
 function clearSessionCookie() {
-  return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`;
+  const securePart = COOKIE_SECURE ? '; Secure' : '';
+  return `${COOKIE_NAME}=; Path=/; HttpOnly; SameSite=${COOKIE_SAMESITE}${securePart}; Max-Age=0`;
 }
 
 async function readJsonBody(req) {
@@ -537,10 +565,26 @@ async function handleRequest(req, res) {
   const pathname = url.pathname;
   const method = req.method || 'GET';
 
+  if (method === 'OPTIONS') {
+    const cors = getCorsHeaders(req);
+    if (Object.keys(cors).length === 0) {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+    res.writeHead(204, cors);
+    res.end();
+    return;
+  }
+
   try {
-    // Health check
+    // Health check (verifies SQLite connectivity)
     if (method === 'GET' && pathname === '/api/health') {
-      return sendJson(res, 200, { ok: true });
+      const check = db.prepare('SELECT 1 AS ok').get();
+      if (!check || check.ok !== 1) {
+        return sendJson(req, res, 503, { ok: false, db: 'unavailable' });
+      }
+      return sendJson(req, res, 200, { ok: true, db: 'connected' });
     }
 
     // Auth: login
@@ -551,10 +595,10 @@ async function handleRequest(req, res) {
       const password = String(body.password || '');
 
       if (role !== 'patient' && role !== 'doctor') {
-        return sendJson(res, 400, { error: 'Role must be patient or doctor.' });
+        return sendJson(req, res, 400, { error: 'Role must be patient or doctor.' });
       }
       if (!isValidEmail(email) || !password) {
-        return sendJson(res, 400, { error: 'Please enter a valid email and password.' });
+        return sendJson(req, res, 400, { error: 'Please enter a valid email and password.' });
       }
 
       const userRow = db
@@ -562,7 +606,7 @@ async function handleRequest(req, res) {
         .get(role, email);
 
       if (!userRow || !verifyPassword(password, userRow.password_hash)) {
-        return sendJson(res, 401, { error: 'Invalid email or password for the selected role.' });
+        return sendJson(req, res, 401, { error: 'Invalid email or password for the selected role.' });
       }
 
       // Sync latest display name
@@ -576,8 +620,7 @@ async function handleRequest(req, res) {
       }
 
       const { token, session } = createSessionForUser({ ...userRow, name: displayName });
-      return sendJson(
-        res,
+      return sendJson(req, res,
         200,
         { session },
         { 'Set-Cookie': setSessionCookie(token) }
@@ -594,23 +637,23 @@ async function handleRequest(req, res) {
       const phone = String(body.phone || '').trim();
 
       if (role !== 'patient' && role !== 'doctor') {
-        return sendJson(res, 400, { error: 'Role must be patient or doctor.' });
+        return sendJson(req, res, 400, { error: 'Role must be patient or doctor.' });
       }
       if (fullName.length < 2) {
-        return sendJson(res, 400, { error: 'Please enter your full name.' });
+        return sendJson(req, res, 400, { error: 'Please enter your full name.' });
       }
       if (!isValidEmail(email)) {
-        return sendJson(res, 400, { error: 'Please enter a valid email address.' });
+        return sendJson(req, res, 400, { error: 'Please enter a valid email address.' });
       }
       if (password.length < 6) {
-        return sendJson(res, 400, { error: 'Password must be at least 6 characters.' });
+        return sendJson(req, res, 400, { error: 'Password must be at least 6 characters.' });
       }
 
       const existing = db
         .prepare('SELECT 1 FROM users WHERE role = ? AND LOWER(email) = LOWER(?)')
         .get(role, email);
       if (existing) {
-        return sendJson(res, 409, { error: `A ${role} account with this email already exists.` });
+        return sendJson(req, res, 409, { error: `A ${role} account with this email already exists.` });
       }
 
       const now = new Date().toISOString();
@@ -676,7 +719,7 @@ async function handleRequest(req, res) {
         ).run(userRow.id, userRow.role, userRow.linked_id, userRow.email, userRow.name, userRow.password_hash, 0, now, now);
 
         const { token, session } = createSessionForUser(userRow);
-        return sendJson(res, 201, { session }, { 'Set-Cookie': setSessionCookie(token) });
+        return sendJson(req, res, 201, { session }, { 'Set-Cookie': setSessionCookie(token) });
       } else {
         const doctorId = uid('doc');
         const doctorName = fullName.startsWith('Dr.') ? fullName : `Dr. ${fullName}`;
@@ -704,7 +747,7 @@ async function handleRequest(req, res) {
         ).run(userRow.id, userRow.role, userRow.linked_id, userRow.email, userRow.name, userRow.password_hash, 0, now, now);
 
         const { token, session } = createSessionForUser(userRow);
-        return sendJson(res, 201, { session }, { 'Set-Cookie': setSessionCookie(token) });
+        return sendJson(req, res, 201, { session }, { 'Set-Cookie': setSessionCookie(token) });
       }
     }
 
@@ -714,14 +757,14 @@ async function handleRequest(req, res) {
       if (session) {
         db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(session.tokenHash);
       }
-      return sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie() });
+      return sendJson(req, res, 200, { ok: true }, { 'Set-Cookie': clearSessionCookie() });
     }
 
     // Auth: me
     if (method === 'GET' && pathname === '/api/auth/me') {
       const session = getSessionFromReq(req);
-      if (!session) return sendJson(res, 401, { error: 'Not authenticated.' });
-      return sendJson(res, 200, {
+      if (!session) return sendJson(req, res, 401, { error: 'Not authenticated.' });
+      return sendJson(req, res, 200, {
         session: {
           role: session.role,
           userId: session.userId,
@@ -735,7 +778,7 @@ async function handleRequest(req, res) {
     // All routes below require authentication
     const session = getSessionFromReq(req);
     if (!session) {
-      return sendJson(res, 401, { error: 'Authentication required.' });
+      return sendJson(req, res, 401, { error: 'Authentication required.' });
     }
 
     // Bootstrap state scoped strictly to the logged-in user
@@ -744,12 +787,12 @@ async function handleRequest(req, res) {
         session.role === 'patient'
           ? buildPatientBootstrap(session.userId)
           : buildDoctorBootstrap(session.userId);
-      return sendJson(res, 200, data);
+      return sendJson(req, res, 200, data);
     }
 
     // Public doctor directory (for authenticated users)
     if (method === 'GET' && pathname === '/api/doctors') {
-      return sendJson(res, 200, { doctors: publicDoctorDirectory() });
+      return sendJson(req, res, 200, { doctors: publicDoctorDirectory() });
     }
 
     // Booked time slots for a doctor & date (no patient details leaked)
@@ -758,7 +801,7 @@ async function handleRequest(req, res) {
       const doctorId = decodeURIComponent(slotsMatch[1]);
       const date = url.searchParams.get('date') || '';
       if (!isValidISODate(date)) {
-        return sendJson(res, 400, { error: 'Valid date (YYYY-MM-DD) is required.' });
+        return sendJson(req, res, 400, { error: 'Valid date (YYYY-MM-DD) is required.' });
       }
       const rows = db
         .prepare(
@@ -766,7 +809,7 @@ async function handleRequest(req, res) {
            WHERE doctor_id = ? AND date = ? AND status != 'Cancelled'`
         )
         .all(doctorId, date);
-      return sendJson(res, 200, { bookedSlots: rows.map((r) => r.time) });
+      return sendJson(req, res, 200, { bookedSlots: rows.map((r) => r.time) });
     }
 
     // Get specific patient details (strictly authorized)
@@ -777,10 +820,10 @@ async function handleRequest(req, res) {
 
       if (session.role === 'patient') {
         if (patientId !== session.userId) {
-          return sendJson(res, 403, { error: 'Forbidden: you can only access your own records.' });
+          return sendJson(req, res, 403, { error: 'Forbidden: you can only access your own records.' });
         }
-        if (!pRow) return sendJson(res, 404, { error: 'Patient not found.' });
-        return sendJson(res, 200, {
+        if (!pRow) return sendJson(req, res, 404, { error: 'Patient not found.' });
+        return sendJson(req, res, 200, {
           patient: mapPatientFull(pRow),
           accessLevel: 'full',
           consultations: db
@@ -803,11 +846,11 @@ async function handleRequest(req, res) {
       // 2) Active appointment only => basic details + treatment history ONLY
       // 3) Neither => 403 Forbidden
       if (!pRow) {
-        return sendJson(res, 403, { error: 'Forbidden: you are not authorized to view this patient.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you are not authorized to view this patient.' });
       }
       const hasGrant = doctorHasAllowedGrant(session.userId, patientId);
       if (hasGrant) {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           patient: { ...mapPatientFull(pRow), accessLevel: 'full' },
           accessLevel: 'full',
           consultations: db
@@ -827,7 +870,7 @@ async function handleRequest(req, res) {
 
       const hasBooking = doctorHasActiveAppointment(session.userId, patientId);
       if (hasBooking) {
-        return sendJson(res, 200, {
+        return sendJson(req, res, 200, {
           patient: mapPatientBasicForBooking(pRow),
           accessLevel: 'booked_only',
           consultations: [],
@@ -836,24 +879,24 @@ async function handleRequest(req, res) {
         });
       }
 
-      return sendJson(res, 403, { error: 'Forbidden: you are not authorized to view this patient.' });
+      return sendJson(req, res, 403, { error: 'Forbidden: you are not authorized to view this patient.' });
     }
 
     // Update patient profile (own profile only)
     if (method === 'PUT' && patientGetMatch) {
       const patientId = decodeURIComponent(patientGetMatch[1]);
       if (session.role !== 'patient' || patientId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: you can only edit your own profile.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you can only edit your own profile.' });
       }
       const body = await readJsonBody(req);
       const current = db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId);
-      if (!current) return sendJson(res, 404, { error: 'Patient not found.' });
+      if (!current) return sendJson(req, res, 404, { error: 'Patient not found.' });
 
       updatePatientPasswordOrEmail(session, body.email, body.currentPassword, body.newPassword);
 
       const fullName = body.fullName !== undefined ? String(body.fullName).trim() : current.full_name;
       if (fullName.length < 2) {
-        return sendJson(res, 400, { error: 'Enter a valid full name.' });
+        return sendJson(req, res, 400, { error: 'Enter a valid full name.' });
       }
       const email =
         body.email !== undefined && String(body.email).trim()
@@ -861,7 +904,7 @@ async function handleRequest(req, res) {
           : current.email;
       const age = body.age !== undefined ? Number(body.age) : current.age;
       if (!Number.isFinite(age) || age < 0 || age > 125) {
-        return sendJson(res, 400, { error: 'Age must be between 0 and 125.' });
+        return sendJson(req, res, 400, { error: 'Age must be between 0 and 125.' });
       }
       const allergiesArr = Array.isArray(body.allergies)
         ? body.allergies.map((a) => String(a).trim()).filter(Boolean)
@@ -924,7 +967,7 @@ async function handleRequest(req, res) {
       db.prepare('UPDATE access_requests SET patient_name = ? WHERE patient_id = ?').run(fullName, patientId);
 
       const updated = db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId);
-      return sendJson(res, 200, {
+      return sendJson(req, res, 200, {
         patient: mapPatientFull(updated),
         session: { ...session, name: fullName, email },
       });
@@ -935,17 +978,17 @@ async function handleRequest(req, res) {
     if (method === 'PUT' && doctorPutMatch) {
       const doctorId = decodeURIComponent(doctorPutMatch[1]);
       if (session.role !== 'doctor' || doctorId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: you can only edit your own profile.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you can only edit your own profile.' });
       }
       const body = await readJsonBody(req);
       const current = db.prepare('SELECT * FROM doctors WHERE id = ?').get(doctorId);
-      if (!current) return sendJson(res, 404, { error: 'Doctor not found.' });
+      if (!current) return sendJson(req, res, 404, { error: 'Doctor not found.' });
 
       updatePatientPasswordOrEmail(session, body.email, body.currentPassword, body.newPassword);
 
       const name = body.name !== undefined ? String(body.name).trim() : current.name;
       if (name.length < 3) {
-        return sendJson(res, 400, { error: 'Enter a valid doctor full name.' });
+        return sendJson(req, res, 400, { error: 'Enter a valid doctor full name.' });
       }
       const email =
         body.email !== undefined && String(body.email).trim()
@@ -977,7 +1020,7 @@ async function handleRequest(req, res) {
       );
 
       const updated = db.prepare('SELECT * FROM doctors WHERE id = ?').get(doctorId);
-      return sendJson(res, 200, {
+      return sendJson(req, res, 200, {
         doctor: mapDoctor(updated),
         session: { ...session, name, email },
       });
@@ -988,7 +1031,7 @@ async function handleRequest(req, res) {
     if (method === 'POST' && patConsultMatch) {
       const patientId = decodeURIComponent(patConsultMatch[1]);
       if (session.role !== 'patient' || patientId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: you can only add records to your own profile.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you can only add records to your own profile.' });
       }
       const body = await readJsonBody(req);
       const id = uid('cons');
@@ -1025,7 +1068,7 @@ async function handleRequest(req, res) {
           `UPDATE patients SET last_visit_date = CASE WHEN ? > last_visit_date THEN ? ELSE last_visit_date END WHERE id = ?`
         ).run(row.date, row.date, patientId);
       }
-      return sendJson(res, 201, { consultation: mapConsultation(row) });
+      return sendJson(req, res, 201, { consultation: mapConsultation(row) });
     }
 
     // Patient or granted doctor: get treatments (read-only for doctors)
@@ -1034,11 +1077,11 @@ async function handleRequest(req, res) {
       const patientId = decodeURIComponent(patTxMatch[1]);
       if (session.role === 'patient') {
         if (patientId !== session.userId) {
-          return sendJson(res, 403, { error: 'Forbidden: you can only view your own treatments.' });
+          return sendJson(req, res, 403, { error: 'Forbidden: you can only view your own treatments.' });
         }
       } else {
         if (!doctorHasAllowedGrant(session.userId, patientId)) {
-          return sendJson(res, 403, {
+          return sendJson(req, res, 403, {
             error: 'Forbidden: patient must grant full record access to view treatments.',
           });
         }
@@ -1047,22 +1090,22 @@ async function handleRequest(req, res) {
         .prepare('SELECT * FROM treatments WHERE patient_id = ?')
         .all(patientId)
         .map(mapTreatment);
-      return sendJson(res, 200, { treatments: rows });
+      return sendJson(req, res, 200, { treatments: rows });
     }
 
     // Patient: add treatment
     if (method === 'POST' && patTxMatch) {
       const patientId = decodeURIComponent(patTxMatch[1]);
       if (session.role !== 'patient' || patientId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: you can only add treatments to your own profile.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you can only add treatments to your own profile.' });
       }
       const body = await readJsonBody(req);
       if (body.patientId !== undefined && String(body.patientId) !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: cannot add treatments for another patient.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: cannot add treatments for another patient.' });
       }
       const validated = validateTreatmentInput(body);
       if (validated.error) {
-        return sendJson(res, 400, { error: validated.error });
+        return sendJson(req, res, 400, { error: validated.error });
       }
       const { title, category, status, notes, startDate, endDate, period } = validated.value;
       const provider = String(body.provider || '').trim() || 'Patient Added';
@@ -1072,30 +1115,30 @@ async function handleRequest(req, res) {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       ).run(id, patientId, title, provider, period, category, status, notes, startDate, endDate);
       const row = db.prepare('SELECT * FROM treatments WHERE id = ?').get(id);
-      return sendJson(res, 201, { treatment: mapTreatment(row) });
+      return sendJson(req, res, 201, { treatment: mapTreatment(row) });
     }
 
     // Patient: edit own treatment (including status change)
     const txPutMatch = pathname.match(/^\/api\/treatments\/([^/]+)$/);
     if (method === 'PUT' && txPutMatch) {
       if (session.role !== 'patient') {
-        return sendJson(res, 403, { error: 'Forbidden: doctors can only view treatments.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: doctors can only view treatments.' });
       }
       const txId = decodeURIComponent(txPutMatch[1]);
       const existing = db.prepare('SELECT * FROM treatments WHERE id = ?').get(txId);
       if (!existing) {
-        return sendJson(res, 404, { error: 'Treatment not found.' });
+        return sendJson(req, res, 404, { error: 'Treatment not found.' });
       }
       if (existing.patient_id !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: you can only edit your own treatments.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: you can only edit your own treatments.' });
       }
       const body = await readJsonBody(req);
       if (body.patientId !== undefined && String(body.patientId) !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: cannot reassign treatment to another patient.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: cannot reassign treatment to another patient.' });
       }
       const validated = validateTreatmentInput(body);
       if (validated.error) {
-        return sendJson(res, 400, { error: validated.error });
+        return sendJson(req, res, 400, { error: validated.error });
       }
       const { title, category, status, notes, startDate, endDate, period } = validated.value;
       db.prepare(
@@ -1104,7 +1147,7 @@ async function handleRequest(req, res) {
          WHERE id = ? AND patient_id = ?`
       ).run(title, category, status, notes, startDate, endDate, period, txId, session.userId);
       const row = db.prepare('SELECT * FROM treatments WHERE id = ?').get(txId);
-      return sendJson(res, 200, { treatment: mapTreatment(row) });
+      return sendJson(req, res, 200, { treatment: mapTreatment(row) });
     }
 
     // Patient: add symptom
@@ -1112,7 +1155,7 @@ async function handleRequest(req, res) {
     if (method === 'POST' && patSymMatch) {
       const patientId = decodeURIComponent(patSymMatch[1]);
       if (session.role !== 'patient' || patientId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden.' });
+        return sendJson(req, res, 403, { error: 'Forbidden.' });
       }
       const body = await readJsonBody(req);
       const id = uid('sym');
@@ -1130,37 +1173,37 @@ async function handleRequest(req, res) {
         body.loggedTime ?? null
       );
       const row = db.prepare('SELECT * FROM symptoms WHERE id = ?').get(id);
-      return sendJson(res, 201, { symptom: mapSymptom(row) });
+      return sendJson(req, res, 201, { symptom: mapSymptom(row) });
     }
 
     // Patient: delete own symptom
     const symDelMatch = pathname.match(/^\/api\/symptoms\/([^/]+)$/);
     if (method === 'DELETE' && symDelMatch) {
-      if (session.role !== 'patient') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'patient') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const symId = decodeURIComponent(symDelMatch[1]);
       const symRow = db.prepare('SELECT patient_id FROM symptoms WHERE id = ?').get(symId);
-      if (!symRow) return sendJson(res, 404, { error: 'Symptom not found.' });
+      if (!symRow) return sendJson(req, res, 404, { error: 'Symptom not found.' });
       if (symRow.patient_id !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden.' });
+        return sendJson(req, res, 403, { error: 'Forbidden.' });
       }
       db.prepare('DELETE FROM symptoms WHERE id = ?').run(symId);
-      return sendJson(res, 200, { ok: true });
+      return sendJson(req, res, 200, { ok: true });
     }
 
     // Patient: respond to access request
     const reqRespMatch = pathname.match(/^\/api\/patient\/access-requests\/([^/]+)\/respond$/);
     if (method === 'POST' && reqRespMatch) {
-      if (session.role !== 'patient') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'patient') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const requestId = decodeURIComponent(reqRespMatch[1]);
       const body = await readJsonBody(req);
       const decision = body.decision;
       if (decision !== 'approved' && decision !== 'declined') {
-        return sendJson(res, 400, { error: 'Decision must be approved or declined.' });
+        return sendJson(req, res, 400, { error: 'Decision must be approved or declined.' });
       }
       const reqRow = db.prepare('SELECT * FROM access_requests WHERE id = ?').get(requestId);
-      if (!reqRow) return sendJson(res, 404, { error: 'Access request not found.' });
+      if (!reqRow) return sendJson(req, res, 404, { error: 'Access request not found.' });
       if (reqRow.patient_id !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden.' });
+        return sendJson(req, res, 403, { error: 'Forbidden.' });
       }
 
       db.prepare('UPDATE access_requests SET status = ? WHERE id = ?').run(decision, requestId);
@@ -1184,20 +1227,20 @@ async function handleRequest(req, res) {
           ).run(uid('grant'), reqRow.patient_id, reqRow.doctor_id, getTodayISO(), JSON.stringify(patientConsults));
         }
       }
-      return sendJson(res, 200, { ok: true });
+      return sendJson(req, res, 200, { ok: true });
     }
 
     // Patient: grant/update doctor access
     if (method === 'POST' && pathname === '/api/patient/access-grants') {
-      if (session.role !== 'patient') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'patient') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const body = await readJsonBody(req);
       const patientId = session.userId;
       if (body.patientId && body.patientId !== patientId) {
-        return sendJson(res, 403, { error: 'Forbidden.' });
+        return sendJson(req, res, 403, { error: 'Forbidden.' });
       }
       const doctorId = String(body.doctorId || '').trim();
       const doctor = db.prepare('SELECT id FROM doctors WHERE id = ?').get(doctorId);
-      if (!doctor) return sendJson(res, 404, { error: 'Doctor not found.' });
+      if (!doctor) return sendJson(req, res, 404, { error: 'Doctor not found.' });
 
       const sharedSummary = body.sharedSummary ? 1 : 0;
       const sharedConsultIds = Array.isArray(body.sharedConsultationIds)
@@ -1231,33 +1274,33 @@ async function handleRequest(req, res) {
          WHERE patient_id = ? AND doctor_id = ? AND status = 'pending'`
       ).run(patientId, doctorId);
 
-      return sendJson(res, 200, { ok: true });
+      return sendJson(req, res, 200, { ok: true });
     }
 
     // Patient: revoke doctor access
     const revokeMatch = pathname.match(/^\/api\/patient\/access-grants\/([^/]+)$/);
     if (method === 'DELETE' && revokeMatch) {
-      if (session.role !== 'patient') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'patient') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const doctorId = decodeURIComponent(revokeMatch[1]);
       db.prepare(
         `UPDATE access_grants SET status = 'revoked' WHERE patient_id = ? AND doctor_id = ?`
       ).run(session.userId, doctorId);
-      return sendJson(res, 200, { ok: true });
+      return sendJson(req, res, 200, { ok: true });
     }
 
     // Doctor: send access request by patient ID
     if (method === 'POST' && pathname === '/api/doctor/access-requests') {
-      if (session.role !== 'doctor') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'doctor') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const body = await readJsonBody(req);
       const patientId = String(body.patientId || '').trim().toUpperCase();
       const doctor = db.prepare('SELECT * FROM doctors WHERE id = ?').get(session.userId);
       const patient = db.prepare('SELECT id, full_name FROM patients WHERE UPPER(id) = ?').get(patientId);
-      if (!doctor) return sendJson(res, 404, { error: 'Doctor profile not found.' });
+      if (!doctor) return sendJson(req, res, 404, { error: 'Doctor profile not found.' });
       if (!patient) {
-        return sendJson(res, 404, { error: `No patient found with ID "${patientId}".` });
+        return sendJson(req, res, 404, { error: `No patient found with ID "${patientId}".` });
       }
       if (doctorHasAllowedGrant(doctor.id, patient.id)) {
-        return sendJson(res, 409, { error: `${patient.full_name} (${patient.id}) has already granted you access.` });
+        return sendJson(req, res, 409, { error: `${patient.full_name} (${patient.id}) has already granted you access.` });
       }
       const pending = db
         .prepare(
@@ -1265,7 +1308,7 @@ async function handleRequest(req, res) {
         )
         .get(patient.id, doctor.id);
       if (pending) {
-        return sendJson(res, 409, { error: `An access request for ${patient.full_name} (${patient.id}) is already pending.` });
+        return sendJson(req, res, 409, { error: `An access request for ${patient.full_name} (${patient.id}) is already pending.` });
       }
       const id = uid('req');
       db.prepare(
@@ -1283,19 +1326,19 @@ async function handleRequest(req, res) {
         getTodayISO()
       );
       const row = db.prepare('SELECT * FROM access_requests WHERE id = ?').get(id);
-      return sendJson(res, 201, { accessRequest: mapAccessRequest(row) });
+      return sendJson(req, res, 201, { accessRequest: mapAccessRequest(row) });
     }
 
     // Doctor: log access history (only when access grant is allowed)
     if (method === 'POST' && pathname === '/api/doctor/access-history') {
-      if (session.role !== 'doctor') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'doctor') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const body = await readJsonBody(req);
       const patientId = String(body.patientId || '').trim();
       if (!doctorHasAllowedGrant(session.userId, patientId)) {
-        return sendJson(res, 403, { error: 'Forbidden: full record access is required.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: full record access is required.' });
       }
       const doctor = db.prepare('SELECT * FROM doctors WHERE id = ?').get(session.userId);
-      if (!doctor) return sendJson(res, 404, { error: 'Doctor not found.' });
+      if (!doctor) return sendJson(req, res, 404, { error: 'Doctor not found.' });
       const recordViewed = String(body.recordViewed || 'Patient History & Active Summary');
       const viewedAt = formatTimestampNow();
       const top = db
@@ -1315,22 +1358,22 @@ async function handleRequest(req, res) {
            VALUES (?, ?, ?, ?, ?, ?, ?)`
         ).run(uid('ah'), patientId, doctor.id, doctor.name, doctor.speciality, recordViewed, viewedAt);
       }
-      return sendJson(res, 201, { ok: true });
+      return sendJson(req, res, 201, { ok: true });
     }
 
     // Doctor: add consultation (STRICTLY requires allowed access grant, NOT appointment alone)
     if (method === 'POST' && pathname === '/api/doctor/consultations') {
-      if (session.role !== 'doctor') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'doctor') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const body = await readJsonBody(req);
       const patientId = String(body.patientId || '').trim();
       if (!doctorHasAllowedGrant(session.userId, patientId)) {
-        return sendJson(res, 403, {
+        return sendJson(req, res, 403, {
           error: 'Forbidden: patient must grant full record access before adding consultations.',
         });
       }
       const doctor = db.prepare('SELECT * FROM doctors WHERE id = ?').get(session.userId);
       const patient = db.prepare('SELECT * FROM patients WHERE id = ?').get(patientId);
-      if (!doctor || !patient) return sendJson(res, 404, { error: 'Doctor or patient not found.' });
+      if (!doctor || !patient) return sendJson(req, res, 404, { error: 'Doctor or patient not found.' });
 
       const consultId = uid('cons');
       const date = String(body.date || getTodayISO());
@@ -1411,7 +1454,7 @@ async function handleRequest(req, res) {
       }
 
       const row = db.prepare('SELECT * FROM consultations WHERE id = ?').get(consultId);
-      return sendJson(res, 201, { consultation: mapConsultation(row) });
+      return sendJson(req, res, 201, { consultation: mapConsultation(row) });
     }
 
     // Appointments: list
@@ -1426,7 +1469,7 @@ async function handleRequest(req, res) {
              ORDER BY a.date ASC, a.time ASC`
           )
           .all(session.userId);
-        return sendJson(res, 200, { appointments: rows.map(mapAppointment) });
+        return sendJson(req, res, 200, { appointments: rows.map(mapAppointment) });
       } else {
         const rows = db
           .prepare(
@@ -1438,18 +1481,18 @@ async function handleRequest(req, res) {
              ORDER BY a.date ASC, a.time ASC`
           )
           .all(session.userId);
-        return sendJson(res, 200, { appointments: rows.map(mapAppointment) });
+        return sendJson(req, res, 200, { appointments: rows.map(mapAppointment) });
       }
     }
 
     // Appointments: book (patient only)
     if (method === 'POST' && pathname === '/api/appointments') {
       if (session.role !== 'patient') {
-        return sendJson(res, 403, { error: 'Only patients can book appointments.' });
+        return sendJson(req, res, 403, { error: 'Only patients can book appointments.' });
       }
       const body = await readJsonBody(req);
       if (body.patientId && body.patientId !== session.userId) {
-        return sendJson(res, 403, { error: 'Forbidden: cannot book on behalf of another patient.' });
+        return sendJson(req, res, 403, { error: 'Forbidden: cannot book on behalf of another patient.' });
       }
       const doctorId = String(body.doctorId || '').trim();
       const date = String(body.date || '').trim();
@@ -1457,27 +1500,27 @@ async function handleRequest(req, res) {
       const reason = String(body.reason || '').trim();
 
       const doctor = db.prepare('SELECT id, name, speciality, clinic FROM doctors WHERE id = ?').get(doctorId);
-      if (!doctor) return sendJson(res, 404, { error: 'Selected doctor not found.' });
+      if (!doctor) return sendJson(req, res, 404, { error: 'Selected doctor not found.' });
       if (!isValidISODate(date)) {
-        return sendJson(res, 400, { error: 'Please select a valid date (YYYY-MM-DD).' });
+        return sendJson(req, res, 400, { error: 'Please select a valid date (YYYY-MM-DD).' });
       }
       const today = getTodayISO();
       if (date < today) {
-        return sendJson(res, 400, { error: 'Cannot book an appointment in the past.' });
+        return sendJson(req, res, 400, { error: 'Cannot book an appointment in the past.' });
       }
       if (!normalizedTime) {
-        return sendJson(res, 400, { error: 'Please select a valid appointment time.' });
+        return sendJson(req, res, 400, { error: 'Please select a valid appointment time.' });
       }
       if (date === today) {
         const now = new Date();
         const nowMins = now.getHours() * 60 + now.getMinutes();
         const slotMins = parseTimeToMinutes(normalizedTime);
         if (slotMins !== null && slotMins <= nowMins) {
-          return sendJson(res, 400, { error: 'Cannot book a time slot that has already passed today.' });
+          return sendJson(req, res, 400, { error: 'Cannot book a time slot that has already passed today.' });
         }
       }
       if (!reason) {
-        return sendJson(res, 400, { error: 'Please enter a reason for the appointment.' });
+        return sendJson(req, res, 400, { error: 'Please enter a reason for the appointment.' });
       }
 
       const conflict = db
@@ -1487,13 +1530,13 @@ async function handleRequest(req, res) {
         )
         .get(doctorId, date, normalizedTime);
       if (conflict) {
-        return sendJson(res, 409, {
+        return sendJson(req, res, 409, {
           error: 'This doctor is already booked at the selected date and time. Please choose another slot.',
         });
       }
 
       const patient = db.prepare('SELECT id, full_name, allergies_json FROM patients WHERE id = ?').get(session.userId);
-      if (!patient) return sendJson(res, 404, { error: 'Patient profile not found.' });
+      if (!patient) return sendJson(req, res, 404, { error: 'Patient profile not found.' });
       const allergies = JSON.parse(patient.allergies_json || '[]');
       const allergyBadge = allergies.length > 0 ? `${allergies[0]} Allergy` : null;
 
@@ -1505,7 +1548,7 @@ async function handleRequest(req, res) {
         ).run(id, doctorId, patient.id, patient.full_name, reason, normalizedTime, date, allergyBadge, new Date().toISOString());
       } catch (err) {
         if (String(err.message || '').includes('UNIQUE')) {
-          return sendJson(res, 409, {
+          return sendJson(req, res, 409, {
             error: 'This doctor is already booked at the selected date and time. Please choose another slot.',
           });
         }
@@ -1520,7 +1563,7 @@ async function handleRequest(req, res) {
            WHERE a.id = ?`
         )
         .get(id);
-      return sendJson(res, 201, { appointment: mapAppointment(row) });
+      return sendJson(req, res, 201, { appointment: mapAppointment(row) });
     }
 
     // Appointments: update status
@@ -1530,22 +1573,22 @@ async function handleRequest(req, res) {
       const body = await readJsonBody(req);
       const nextStatus = String(body.status || '');
       if (!['Scheduled', 'Completed', 'Cancelled'].includes(nextStatus)) {
-        return sendJson(res, 400, { error: 'Invalid status.' });
+        return sendJson(req, res, 400, { error: 'Invalid status.' });
       }
       const apt = db.prepare('SELECT * FROM appointments WHERE id = ?').get(aptId);
-      if (!apt) return sendJson(res, 404, { error: 'Appointment not found.' });
+      if (!apt) return sendJson(req, res, 404, { error: 'Appointment not found.' });
 
       if (session.role === 'doctor') {
-        if (apt.doctor_id !== session.userId) return sendJson(res, 403, { error: 'Forbidden.' });
+        if (apt.doctor_id !== session.userId) return sendJson(req, res, 403, { error: 'Forbidden.' });
       } else {
         if (apt.patient_id !== session.userId || nextStatus !== 'Cancelled') {
-          return sendJson(res, 403, { error: 'Patients can only cancel their own appointments.' });
+          return sendJson(req, res, 403, { error: 'Patients can only cancel their own appointments.' });
         }
       }
 
       db.prepare('UPDATE appointments SET status = ? WHERE id = ?').run(nextStatus, aptId);
       const updated = db.prepare('SELECT * FROM appointments WHERE id = ?').get(aptId);
-      return sendJson(res, 200, { appointment: mapAppointment(updated) });
+      return sendJson(req, res, 200, { appointment: mapAppointment(updated) });
     }
 
     // Follow-ups: list
@@ -1561,7 +1604,7 @@ async function handleRequest(req, res) {
              ORDER BY f.follow_up_date ASC, f.created_at DESC`
           )
           .all(session.userId);
-        return sendJson(res, 200, { followUps: rows.map(mapFollowUp) });
+        return sendJson(req, res, 200, { followUps: rows.map(mapFollowUp) });
       } else {
         const rows = db
           .prepare(
@@ -1573,14 +1616,14 @@ async function handleRequest(req, res) {
              ORDER BY f.follow_up_date ASC, f.created_at DESC`
           )
           .all(session.userId);
-        return sendJson(res, 200, { followUps: rows.map(mapFollowUp) });
+        return sendJson(req, res, 200, { followUps: rows.map(mapFollowUp) });
       }
     }
 
     // Follow-ups: create (doctor only, only for their own assigned or booked patients)
     if (method === 'POST' && pathname === '/api/follow-ups') {
       if (session.role !== 'doctor') {
-        return sendJson(res, 403, { error: 'Only doctors can create follow-ups.' });
+        return sendJson(req, res, 403, { error: 'Only doctors can create follow-ups.' });
       }
       const body = await readJsonBody(req);
       const patientId = String(body.patientId || '').trim();
@@ -1590,18 +1633,18 @@ async function handleRequest(req, res) {
       const hasGrant = doctorHasAllowedGrant(session.userId, patientId);
       const hasBooking = doctorHasActiveAppointment(session.userId, patientId);
       if (!hasGrant && !hasBooking) {
-        return sendJson(res, 403, {
+        return sendJson(req, res, 403, {
           error: 'Forbidden: you can only add follow-ups for your assigned or booked patients.',
         });
       }
       if (!isValidISODate(followUpDate)) {
-        return sendJson(res, 400, { error: 'Please select a valid follow-up date (YYYY-MM-DD).' });
+        return sendJson(req, res, 400, { error: 'Please select a valid follow-up date (YYYY-MM-DD).' });
       }
       if (followUpDate < getTodayISO()) {
-        return sendJson(res, 400, { error: 'Follow-up date cannot be in the past.' });
+        return sendJson(req, res, 400, { error: 'Follow-up date cannot be in the past.' });
       }
       if (!notes) {
-        return sendJson(res, 400, { error: 'Please enter follow-up notes.' });
+        return sendJson(req, res, 400, { error: 'Please enter follow-up notes.' });
       }
 
       const doctor = db.prepare('SELECT id, name, speciality FROM doctors WHERE id = ?').get(session.userId);
@@ -1635,22 +1678,22 @@ async function handleRequest(req, res) {
            WHERE f.id = ?`
         )
         .get(id);
-      return sendJson(res, 201, { followUp: mapFollowUp(row) });
+      return sendJson(req, res, 201, { followUp: mapFollowUp(row) });
     }
 
     // Follow-ups: update status (doctor owner only)
     const fuStatusMatch = pathname.match(/^\/api\/follow-ups\/([^/]+)\/status$/);
     if (method === 'PATCH' && fuStatusMatch) {
-      if (session.role !== 'doctor') return sendJson(res, 403, { error: 'Forbidden.' });
+      if (session.role !== 'doctor') return sendJson(req, res, 403, { error: 'Forbidden.' });
       const fuId = decodeURIComponent(fuStatusMatch[1]);
       const body = await readJsonBody(req);
       const nextStatus = String(body.status || '');
       if (!['Upcoming', 'Completed', 'Cancelled'].includes(nextStatus)) {
-        return sendJson(res, 400, { error: 'Invalid follow-up status.' });
+        return sendJson(req, res, 400, { error: 'Invalid follow-up status.' });
       }
       const fu = db.prepare('SELECT * FROM follow_ups WHERE id = ?').get(fuId);
-      if (!fu) return sendJson(res, 404, { error: 'Follow-up not found.' });
-      if (fu.doctor_id !== session.userId) return sendJson(res, 403, { error: 'Forbidden.' });
+      if (!fu) return sendJson(req, res, 404, { error: 'Follow-up not found.' });
+      if (fu.doctor_id !== session.userId) return sendJson(req, res, 403, { error: 'Forbidden.' });
       db.prepare('UPDATE follow_ups SET status = ? WHERE id = ?').run(nextStatus, fuId);
       const row = db
         .prepare(
@@ -1661,17 +1704,17 @@ async function handleRequest(req, res) {
            WHERE f.id = ?`
         )
         .get(fuId);
-      return sendJson(res, 200, { followUp: mapFollowUp(row) });
+      return sendJson(req, res, 200, { followUp: mapFollowUp(row) });
     }
 
-    return sendJson(res, 404, { error: 'API route not found.' });
+    return sendJson(req, res, 404, { error: 'API route not found.' });
   } catch (err) {
     const status = typeof err?.status === 'number' ? err.status : 500;
     const message = status >= 500 ? 'Internal server error.' : err.message;
     if (status >= 500) {
       console.error('[server error]', err);
     }
-    return sendJson(res, status, { error: message });
+    return sendJson(req, res, status, { error: message });
   }
 }
 

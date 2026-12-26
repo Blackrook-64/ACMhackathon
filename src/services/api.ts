@@ -60,8 +60,11 @@ export class ApiError extends Error {
   }
 }
 
+const API_BASE = String(import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
+
 async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
-  const res = await fetch(url, {
+  const fullUrl = `${API_BASE}${url}`;
+  const res = await fetch(fullUrl, {
     credentials: 'include',
     headers: {
       'Content-Type': 'application/json',
@@ -70,11 +73,20 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
     ...options,
   });
 
+  const contentType = res.headers.get('content-type') || '';
+  const isJson = contentType.includes('application/json');
   let data: Record<string, unknown> = {};
-  try {
-    data = (await res.json()) as Record<string, unknown>;
-  } catch {
-    data = {};
+  if (isJson) {
+    try {
+      data = (await res.json()) as Record<string, unknown>;
+    } catch {
+      data = {};
+    }
+  } else if (res.ok) {
+    throw new ApiError(
+      `Expected JSON from ${url} but received "${contentType || 'non-JSON'}". Check backend URL and /api rewrite.`,
+      502
+    );
   }
 
   if (!res.ok) {
