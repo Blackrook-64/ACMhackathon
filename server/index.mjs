@@ -1,5 +1,8 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   generateSessionToken,
   getTodayISO,
@@ -35,6 +38,114 @@ const ALLOWED_ORIGINS = new Set(
     .filter(Boolean)
 );
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 7; // 7 days
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DIST_DIR = path.resolve(__dirname, '..', 'dist');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.webp': 'image/webp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+};
+
+function serveFile(res, method, filePath, cacheControl) {
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const stat = fs.statSync(filePath);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': stat.size,
+    'Cache-Control': cacheControl,
+    'X-Content-Type-Options': 'nosniff',
+  });
+  if (method === 'HEAD') {
+    res.end();
+    return;
+  }
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    res.end('Internal server error');
+  });
+  stream.pipe(res);
+}
+
+function tryServeStatic(req, res, pathname, method) {
+  if (method !== 'GET' && method !== 'HEAD') {
+    return sendJson(req, res, 405, { error: 'Method not allowed.' });
+  }
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    return sendJson(req, res, 400, { error: 'Invalid URL encoding.' });
+  }
+  if (decoded.includes('\0')) {
+    return sendJson(req, res, 400, { error: 'Invalid path.' });
+  }
+
+  const candidate = path.resolve(DIST_DIR, `.${decoded}`);
+  if (candidate !== DIST_DIR && !candidate.startsWith(DIST_DIR + path.sep)) {
+    return sendJson(req, res, 403, { error: 'Forbidden.' });
+  }
+
+  try {
+    if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
+      const ext = path.extname(candidate).toLowerCase();
+      const cacheControl =
+        ext === '.html'
+          ? 'no-cache'
+          : decoded.startsWith('/assets/')
+            ? 'public, max-age=31536000, immutable'
+            : 'public, max-age=3600';
+      serveFile(res, method, candidate, cacheControl);
+      return true;
+    }
+  } catch {
+    // Fall through to SPA fallback check
+  }
+
+  // Do not return index.html for missing static files with an extension (e.g. .png, .js, .css)
+  if (path.extname(decoded)) {
+    res.writeHead(404, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
+    });
+    res.end('Not Found');
+    return true;
+  }
+
+  const indexPath = path.join(DIST_DIR, 'index.html');
+  if (!fs.existsSync(indexPath)) {
+    return sendJson(req, res, 404, {
+      error: 'Frontend build not found in dist/. Run "npm run build" or use "npm run dev" locally.',
+    });
+  }
+
+  serveFile(res, method, indexPath, 'no-cache');
+  return true;
+}
 
 const db = openDatabase();
 
@@ -775,7 +886,13 @@ async function handleRequest(req, res) {
       });
     }
 
-    // All routes below require authentication
+    // Non-API requests: serve built frontend static assets and SPA fallback
+    const isApiRoute = pathname === '/api' || pathname.startsWith('/api/');
+    if (!isApiRoute) {
+      return tryServeStatic(req, res, pathname, method);
+    }
+
+    // All /api/* routes below require authentication
     const session = getSessionFromReq(req);
     if (!session) {
       return sendJson(req, res, 401, { error: 'Authentication required.' });
